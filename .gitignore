@@ -1,3 +1,6 @@
 .env
 venv/
 __pycache__/
+studymate.db
+
+chroma_db/

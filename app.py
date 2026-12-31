@@ -2,51 +2,60 @@ import fitz                      # PyMuPDF
 import pandas as pd
 import streamlit as st
 
+from backend import (NOT_FOUND_MSG, answer_question, chunk_pages,
+                     generate_quiz, generate_summary, index_chunks)
+from db import get_attempts, get_topic_stats, init_db, save_attempt
+
 st.set_page_config(page_title="AI StudyMate", layout="wide")
+init_db()                         # creates the SQLite tables on first run
+
+WEAK_BELOW = 60                   # a topic under 60% is a weak area
 
 # ---------- Memory between clicks ----------
 # Streamlit re-runs this whole file on every click, so we keep
 # data we need to remember inside st.session_state.
-if "pages" not in st.session_state:
-    st.session_state.pages = []
-if "file_name" not in st.session_state:
-    st.session_state.file_name = None
-if "chat" not in st.session_state:
-    st.session_state.chat = []
-if "summary" not in st.session_state:
-    st.session_state.summary = ""
+defaults = {
+    "pages": [],
+    "file_name": None,
+    "n_chunks": 0,
+    "chat": [],
+    "summary": "",
+    "quiz": [],
+    "quiz_id": 0,
+}
+for key, value in defaults.items():
+    if key not in st.session_state:
+        st.session_state[key] = value
 
-# ---------- Dummy data (will be replaced by the backend later) ----------
-QUIZ = [
-    {"q": "What does RDD stand for in Spark?",
-     "options": ["Resilient Distributed Dataset", "Random Data Driver", "Rapid Data Document"],
-     "answer": "Resilient Distributed Dataset", "topic": "Spark basics"},
-    {"q": "Which language is used with PySpark?",
-     "options": ["Java only", "Python", "C only"],
-     "answer": "Python", "topic": "PySpark"},
-    {"q": "What does ETL stand for?",
-     "options": ["Extract, Transform, Load", "Edit, Test, Launch", "Enter, Track, Log"],
-     "answer": "Extract, Transform, Load", "topic": "ETL"},
-]
-
-# ---------- 1. Sidebar: upload, process, status ----------
+# ---------- Sidebar: upload, process, status ----------
 st.sidebar.title("AI StudyMate")
 uploaded = st.sidebar.file_uploader("Upload a study PDF", type="pdf")
 
 if st.sidebar.button("Process document", disabled=uploaded is None):
-    with st.spinner("Reading the PDF..."):
-        doc = fitz.open(stream=uploaded.read(), filetype="pdf")
-        st.session_state.pages = [
-            {"file": uploaded.name, "page": i + 1, "text": page.get_text()}
-            for i, page in enumerate(doc)
-        ]
-        st.session_state.file_name = uploaded.name
-        st.session_state.chat = []
-        st.session_state.summary = ""
+    try:
+        with st.spinner("Reading the PDF and building the search index..."):
+            # Step 1: extract text page by page (PyMuPDF)
+            doc = fitz.open(stream=uploaded.read(), filetype="pdf")
+            pages = [
+                {"file": uploaded.name, "page": i + 1, "text": page.get_text()}
+                for i, page in enumerate(doc)
+            ]
+            # Steps 2-4: chunk -> embed -> store in ChromaDB
+            n_chunks = index_chunks(chunk_pages(pages))
+
+            st.session_state.pages = pages
+            st.session_state.file_name = uploaded.name
+            st.session_state.n_chunks = n_chunks
+            st.session_state.chat = []
+            st.session_state.summary = ""
+            st.session_state.quiz = []
+    except Exception as e:
+        st.sidebar.error(f"Could not process the document: {e}")
 
 if st.session_state.file_name:
     st.sidebar.success(f"Ready: {st.session_state.file_name} "
                        f"({len(st.session_state.pages)} pages)")
+    st.sidebar.caption(f"{st.session_state.n_chunks} chunks stored in ChromaDB")
 elif uploaded is not None:
     st.sidebar.info(f"Selected: {uploaded.name}. Click 'Process document'.")
 else:
@@ -58,15 +67,16 @@ tab_chat, tab_summary, tab_quiz, tab_progress = st.tabs(
     ["Chat Q&A", "Summary", "Quiz", "Progress"]
 )
 
-# ---------- 2. Chat Q&A tab ----------
+# ---------- 1. Chat Q&A tab (RAG) ----------
 with tab_chat:
     st.caption("Answers come only from your uploaded PDF.")
 
     for msg in st.session_state.chat:
         with st.chat_message(msg["role"]):
             st.write(msg["text"])
-            if "source" in msg:
-                st.info(f"Source: {msg['source']['file']}, page {msg['source']['page']}")
+            if msg.get("sources"):
+                page_list = ", ".join(str(s["page"]) for s in msg["sources"])
+                st.info(f"Source: {msg['sources'][0]['file']}, page {page_list}")
 
     question = st.chat_input("Ask a question about your PDF")
     if question:
@@ -75,67 +85,101 @@ with tab_chat:
             reply = {"role": "assistant",
                      "text": "Please upload and process a PDF first."}
         else:
-            first = st.session_state.pages[0]
-            reply = {"role": "assistant",
-                     "text": "This is a placeholder answer. The real answer "
-                             "will come from your PDF after backend integration.",
-                     "source": {"file": first["file"], "page": first["page"]}}
+            try:
+                with st.spinner("Searching your notes..."):
+                    result = answer_question(question, st.session_state.file_name)
+                reply = {"role": "assistant", "text": result["answer"],
+                         "sources": result["sources"]}
+            except Exception as e:
+                reply = {"role": "assistant", "text": f"Something went wrong: {e}"}
         st.session_state.chat.append(reply)
         st.rerun()
 
-# ---------- 3. Summary tab ----------
+# ---------- 2. Summary tab ----------
 with tab_summary:
     if st.button("Generate summary"):
-        if st.session_state.file_name:
-            st.session_state.summary = (
-                f"### Summary of {st.session_state.file_name}\n"
-                "- Dummy point 1: main idea of the notes\n"
-                "- Dummy point 2: key terms and definitions\n"
-                "- Dummy point 3: important examples"
-            )
-        else:
+        if not st.session_state.pages:
             st.warning("Please upload and process a PDF first.")
+        else:
+            try:
+                with st.spinner("Writing the summary..."):
+                    st.session_state.summary = generate_summary(st.session_state.pages)
+            except Exception as e:
+                st.error(f"Could not generate the summary: {e}")
     if st.session_state.summary:
         st.markdown(st.session_state.summary)
 
-# ---------- 4. Quiz tab ----------
+# ---------- 3. Quiz tab ----------
 with tab_quiz:
-    st.write("Sample questions (dummy data).")
-    with st.form("quiz_form"):
-        answers = []
-        for i, item in enumerate(QUIZ):
-            choice = st.radio(f"Q{i + 1}. {item['q']}", item["options"],
-                              index=None, key=f"quiz_{i}")
-            answers.append(choice)
-        submitted = st.form_submit_button("Submit answers")
+    if st.button("Generate quiz"):
+        if not st.session_state.pages:
+            st.warning("Please upload and process a PDF first.")
+        else:
+            try:
+                with st.spinner("Creating questions from your notes..."):
+                    st.session_state.quiz = generate_quiz(st.session_state.pages, n=5)
+                    st.session_state.quiz_id += 1   # new keys = fresh, empty answers
+            except Exception as e:
+                st.error(f"Could not generate the quiz: {e}")
 
-    if submitted:
-        score = sum(1 for a, item in zip(answers, QUIZ) if a == item["answer"])
-        st.metric("Your score", f"{score} / {len(QUIZ)}")
-        for i, (a, item) in enumerate(zip(answers, QUIZ)):
-            if a == item["answer"]:
-                st.success(f"Q{i + 1}: correct")
+    quiz = st.session_state.quiz
+    if quiz:
+        with st.form("quiz_form"):
+            answers = []
+            for i, item in enumerate(quiz):
+                choice = st.radio(f"Q{i + 1}. {item['question']}", item["options"],
+                                  index=None,
+                                  key=f"quiz_{st.session_state.quiz_id}_{i}")
+                answers.append(choice)
+            submitted = st.form_submit_button("Submit answers")
+
+        if submitted:
+            if None in answers:
+                st.warning("Please answer every question before submitting.")
             else:
-                st.error(f"Q{i + 1}: wrong. Correct answer: {item['answer']}")
+                results = [
+                    {"topic": item["topic"], "question": item["question"],
+                     "correct": a == item["answer"]}
+                    for a, item in zip(answers, quiz)
+                ]
+                score = save_attempt(st.session_state.file_name, results)
+                st.metric("Your score", f"{score} / {len(quiz)}")
+                for i, (a, item) in enumerate(zip(answers, quiz)):
+                    page_note = f" (page {item['page']})" if item.get("page") else ""
+                    if a == item["answer"]:
+                        st.success(f"Q{i + 1}: correct{page_note}")
+                    else:
+                        st.error(f"Q{i + 1}: wrong. Correct answer: "
+                                 f"{item['answer']}{page_note}")
 
-# ---------- 5. Progress dashboard ----------
+# ---------- 4. Progress dashboard (from SQLite) ----------
 with tab_progress:
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Topics covered", 5)
-    c2.metric("Quizzes taken", 3)
-    c3.metric("Average score", "68%")
+    attempts = get_attempts()
+    if not attempts:
+        st.info("No quizzes taken yet. Take a quiz and your progress will appear here.")
+    else:
+        df = pd.DataFrame(attempts, columns=["id", "file", "taken_at", "score", "total"])
+        df["Score (%)"] = (df["score"] / df["total"] * 100).round(0)
+        df["Quiz"] = [f"Quiz {i + 1}" for i in range(len(df))]
 
-    st.subheader("Quiz scores")
-    scores = pd.DataFrame({"Quiz": ["Quiz 1", "Quiz 2", "Quiz 3"],
-                           "Score (%)": [55, 70, 80]}).set_index("Quiz")
-    st.line_chart(scores)
+        topic_rows = get_topic_stats()
+        tdf = pd.DataFrame(topic_rows, columns=["Topic", "correct", "total"])
+        tdf["Score (%)"] = (tdf["correct"] / tdf["total"] * 100).round(0)
 
-    st.subheader("Topics by score")
-    topics = pd.DataFrame({"Topic": ["Spark basics", "PySpark", "ETL", "MLlib"],
-                           "Score (%)": [85, 70, 40, 30]}).set_index("Topic")
-    st.bar_chart(topics)
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Topics covered", len(tdf))
+        c2.metric("Quizzes taken", len(df))
+        c3.metric("Average score", f"{df['Score (%)'].mean():.0f}%")
 
-    st.subheader("Weak areas")
-    weak = topics[topics["Score (%)"] < 50]
-    for topic in weak.index:
-        st.warning(f"{topic}: practise more")
+        st.subheader("Quiz scores")
+        st.line_chart(df.set_index("Quiz")[["Score (%)"]])
+
+        st.subheader("Topics by score")
+        st.bar_chart(tdf.set_index("Topic")[["Score (%)"]])
+
+        st.subheader("Weak areas")
+        weak = tdf[tdf["Score (%)"] < WEAK_BELOW].sort_values("Score (%)")
+        if weak.empty:
+            st.success("No weak areas yet. Keep practising!")
+        for _, row in weak.iterrows():
+            st.warning(f"{row['Topic']}: {row['Score (%)']:.0f}% correct. Practise more.")
